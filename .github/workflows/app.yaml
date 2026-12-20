@@ -11,6 +11,13 @@ on:
     paths-ignore:
       - 'terraform/**'
 
+  workflow_dispatch: # run a deploy by hand from the Actions tab
+
+# Least privilege by default: every job gets read-only access unless it asks
+# for more below.
+permissions:
+  contents: read
+
 jobs:
 
 # -------------------------
@@ -26,7 +33,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Install dependencies
@@ -40,9 +47,32 @@ jobs:
       - name: Test
         run: npm test
 
+      # Helm chart
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.19.0
+
+      - name: Lint Helm chart
+        run: helm lint charts/hivebox --set image.tag=test
+
       # Build Docker image
       - name: Build Docker image
         run: docker build -t hivebox:${{ github.sha }} .
+
+      # Smoke test: retry instead of a fixed sleep
+      - name: Smoke test
+        run: |
+          docker run -d -p 3000:3000 --name smoke hivebox:${{ github.sha }}
+          for i in $(seq 1 15); do
+            if curl -fsS http://localhost:3000/version; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "App did not respond in time"
+          docker logs smoke
+          exit 1
 
       # Save image as artifact
       - name: Save Docker image
@@ -53,6 +83,7 @@ jobs:
         with:
           name: docker-image
           path: hivebox.tar
+          retention-days: 1
 
 
 # -------------------------
@@ -62,12 +93,15 @@ jobs:
     runs-on: ubuntu-latest
 
     permissions:
+      # Scorecard publishes its results with a GitHub OIDC token
       security-events: write
       id-token: write
       contents: read
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: OpenSSF Scorecard
         uses: ossf/scorecard-action@v2.4.0
@@ -81,21 +115,28 @@ jobs:
 
 # -------------------------
 # 3. PUSH IMAGE
+# Only for pushes to main, never for pull requests. Authenticates with
+# GITHUB_TOKEN: a short-lived token GitHub creates for this run, with only the
+# permissions listed below.
 # -------------------------
   release-to-registry:
     needs: build-and-test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
 
     permissions:
       packages: write
       contents: read
 
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+
     steps:
       - uses: actions/checkout@v4
 
       - name: Get version
         id: version
-        run: echo "VERSION=$(jq -r .version package.json)" >> $GITHUB_OUTPUT
+        run: echo "VERSION=$(jq -r .version package.json)" >> "$GITHUB_OUTPUT"
 
       - name: Download image artifact
         uses: actions/download-artifact@v4
@@ -113,49 +154,83 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Tag & Push image
+        id: push
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
         run: |
           IMAGE_ID=ghcr.io/${{ github.repository }}/hivebox
+          # GHCR only accepts lowercase names
           IMAGE_ID=${IMAGE_ID,,}
 
-          docker tag hivebox:${{ github.sha }} $IMAGE_ID:${{ steps.version.outputs.VERSION }}
-          docker tag hivebox:${{ github.sha }} $IMAGE_ID:latest
+          # The commit SHA tag is what gets deployed: every deploy is traceable
+          # to an exact commit and easy to roll back.
+          for TAG in "$GITHUB_SHA" "$VERSION" latest; do
+            docker tag "hivebox:$GITHUB_SHA" "$IMAGE_ID:$TAG"
+            docker push "$IMAGE_ID:$TAG"
+          done
 
-          docker push $IMAGE_ID:${{ steps.version.outputs.VERSION }}
-          docker push $IMAGE_ID:latest
+          echo "image=$IMAGE_ID" >> "$GITHUB_OUTPUT"
 
 
 # -------------------------
 # 4. DEPLOY TO EKS
+# Uses GitHub OIDC to assume a least-privilege IAM role: no AWS keys are
+# stored in GitHub. Skipped unless the AWS_ROLE_ARN repository variable is set
+# (i.e. while the cluster exists).
 # -------------------------
   deploy:
     needs: release-to-registry
+    if: vars.AWS_ROLE_ARN != ''
     runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write # lets this job request a GitHub OIDC token
+
+    concurrency:
+      group: deploy-eks
+      cancel-in-progress: false # never cancel a deploy halfway through
+
+    env:
+      AWS_REGION: eu-west-2
+      CLUSTER_NAME: hivebox-london-cluster
+      NAMESPACE: hivebox
 
     steps:
       - uses: actions/checkout@v4
 
-      # AWS login
+      # AWS login: short-lived credentials via OIDC
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: eu-west-2
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          role-session-name: hivebox-deploy-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Show which identity is deploying
+        run: aws sts get-caller-identity --query Arn --output text
 
       # Connect to EKS
       - name: Update kubeconfig
-        run: |
-          aws eks update-kubeconfig \
-            --region eu-west-2 \
-            --name hivebox-london-cluster
+        run: aws eks update-kubeconfig --region "$AWS_REGION" --name "$CLUSTER_NAME"
 
       # Helm setup
       - name: Setup Helm
         uses: azure/setup-helm@v4
+        with:
+          version: v3.19.0
 
-      # Deploy
+      # Deploy. --atomic rolls back automatically if the new pods never become ready.
       - name: Deploy with Helm
         run: |
           helm upgrade --install hivebox ./charts/hivebox \
-            --set image.repository=ghcr.io/${{ github.repository }}/hivebox \
-            --set image.tag=${{ github.sha }}
+            --namespace "$NAMESPACE" \
+            --set image.repository="${{ needs.release-to-registry.outputs.image }}" \
+            --set image.tag="$GITHUB_SHA" \
+            --set metrics.serviceMonitor.enabled=true \
+            --set metrics.alerts.enabled=true \
+            --set metrics.dashboard.enabled=true \
+            --atomic --wait --timeout 5m
+
+      - name: Check the rollout
+        run: kubectl rollout status deployment/hivebox -n "$NAMESPACE"

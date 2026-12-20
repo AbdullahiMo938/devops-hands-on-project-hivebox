@@ -1,28 +1,58 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ .Release.Name }}-deployment
+  name: {{ include "hivebox.fullname" . }}
+  labels:
+    {{- include "hivebox.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
 spec:
-  replicas: {{ .Values.replicaCount }} # Pulls '2' from values.yaml
+  replicas: {{ .Values.replicaCount }}
   selector:
     matchLabels:
-      app: hivebox
+      {{- include "hivebox.apiSelectorLabels" . | nindent 6 }}
   template:
     metadata:
       labels:
-        app: hivebox
+        {{- include "hivebox.apiSelectorLabels" . | nindent 8 }}
     spec:
+      {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
-        - name: ghcr-secret
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: hivebox
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
           ports:
-            - containerPort: 3000
-          # --- THE READINESS PROBE ---
+            - name: http
+              containerPort: {{ .Values.service.targetPort }}
+              protocol: TCP
           readinessProbe:
             httpGet:
               path: {{ .Values.probes.readinessPath }}
-              port: 3000
+              port: http
             initialDelaySeconds: 5
             periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.probes.livenessPath }}
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          env:
+            - name: REDIS_HOST
+              value: {{ .Values.valkey.enabled | ternary (include "hivebox.valkeyName" .) .Values.valkey.externalHost | quote }}
+            - name: REDIS_PORT
+              value: "6379"
+            {{- range $name, $value := .Values.env }}
+            - name: {{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}

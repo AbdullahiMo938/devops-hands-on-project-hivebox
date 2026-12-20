@@ -1,21 +1,17 @@
 apiVersion: v1
 kind: Service
 metadata:
-  # No curly braces needed for a static name
-  name: hivebox-service
+  name: {{ include "hivebox.fullname" . }}
   labels:
-    # A simple label for organization
-    app: hivebox
+    {{- include "hivebox.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
 spec:
-  # This comes from your values.yaml
   type: {{ .Values.service.type }}
-  ports:
-    - port: {{ .Values.service.port }}
-      # This name must match the 'containerPort' name in your Deployment
-      targetPort: 3000 
-      protocol: TCP
-      name: http
+  # Must match the pod labels exactly, or the Service has no endpoints.
   selector:
-    # This is the "magnet" that finds your pods. 
-    # It MUST match the labels in your Deployment.yaml.
-    app: hivebox
+    {{- include "hivebox.apiSelectorLabels" . | nindent 4 }}
+  ports:
+    - name: http   # the ServiceMonitor scrapes this port by name
+      protocol: TCP
+      port: {{ .Values.service.port }}
+      targetPort: http

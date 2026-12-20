@@ -36,16 +36,17 @@ valkey.on("error", (err) => {
 // ==========================================
 // 3. S3 / MinIO Client
 // ==========================================
+// Settings come from the environment, never from the code:
+// - Local MinIO: set S3_ENDPOINT plus AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
+//   in .env (see .env.example).
+// - Real AWS: leave S3_ENDPOINT unset and the SDK finds short-lived
+//   credentials itself (e.g. an IAM role on EKS), so no keys are stored.
 const s3 = new S3Client({
-  endpoint: process.env.S3_ENDPOINT || "http://localhost:9000",
-  region: "us-east-1",
-
-  credentials: {
-    accessKeyId: process.env.S3_ACCESS_KEY || "minioadmin",
-    secretAccessKey: process.env.S3_SECRET_KEY || "minioadmin",
-  },
-
-  forcePathStyle: true,
+  region: process.env.AWS_REGION || "us-east-1",
+  ...(process.env.S3_ENDPOINT && {
+    endpoint: process.env.S3_ENDPOINT,
+    forcePathStyle: true, // Necessary for MinIO
+  }),
 });
 
 // ==========================================
@@ -61,6 +62,33 @@ const tempGauge = new client.Gauge({
   name: "hivebox_global_avg_temp_24h",
   help: "Average temperature from all active global sensors in the last 24 hours",
   registers: [register]
+});
+
+const archiveCounter = new client.Counter({
+  name: "hivebox_archive_total",
+  help: "Count of archive operations",
+  labelNames: ["result"], // "success" or "failure"
+  registers: [register]
+});
+
+// Request rate, errors and latency for every endpoint (the "RED" metrics).
+const httpDuration = new client.Histogram({
+  name: "hivebox_http_request_duration_seconds",
+  help: "Duration of HTTP requests in seconds",
+  labelNames: ["method", "route", "status_code"],
+  buckets: [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10],
+  registers: [register]
+});
+
+app.use((req, res, next) => {
+  const end = httpDuration.startTimer();
+  res.on("finish", () => {
+    // Use the matched route (e.g. "/temperature"), not the raw URL, so random
+    // paths can't create unlimited label values.
+    const route = req.route ? req.route.path : "unmatched";
+    end({ method: req.method, route, status_code: res.statusCode });
+  });
+  next();
 });
 
 // ==========================================
@@ -162,6 +190,7 @@ async function archiveToStorage() {
     );
 
     console.log(`📁 Archived: ${fileName}`);
+    archiveCounter.inc({ result: "success" });
 
     return {
       status: "success",
@@ -169,6 +198,8 @@ async function archiveToStorage() {
     };
 
   } catch (error) {
+    // Count failures too, so a Grafana panel / alert can show them.
+    archiveCounter.inc({ result: "failure" });
     console.error("❌ S3 Archive Failed:", error.message);
 
     return {
@@ -217,6 +248,17 @@ app.get("/temperature", async (req, res) => {
   res.json(result);
 });
 
+// Readiness Route: Kubernetes only sends traffic to a pod that can reach Valkey
+app.get("/readyz", async (req, res) => {
+  try {
+    await valkey.ping();
+    res.status(200).send("OK");
+  } catch (err) {
+    console.error("❌ Readiness check failed:", err.message);
+    res.status(503).send("Service Unavailable");
+  }
+});
+
 // Prometheus Metrics Route
 app.get("/metrics", async (req, res) => {
   res.setHeader("Content-Type", register.contentType);
@@ -244,16 +286,10 @@ const archiveJob = cron.schedule("*/5 * * * *", async () => {
 });
 
 // ==========================================
-// 9. Start Server
+// 9. Export App
 // ==========================================
-const PORT = process.env.PORT || 3000;
-
-const server = app.listen(PORT, () => {
-  console.log(`🚀 HiveBox Global API running on port ${PORT}`);
-});
-
-// ==========================================
-// 10. Export App
-// ==========================================
+// The server is started in server.js, not here: starting it in both places
+// made the second listen() fail with EADDRINUSE, and tests can import the
+// app without opening a port.
 export default app;
-export { archiveJob, valkey, server };
+export { archiveJob, valkey };

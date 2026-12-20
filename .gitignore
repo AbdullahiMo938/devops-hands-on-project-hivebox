@@ -58,3 +58,18 @@ coverage/
 # =========================
 .vscode/
 .idea/
+# =========================
+# Secrets and keys
+# =========================
+.env.*
+!.env.example
+*.pem
+*.key
+
+# =========================
+# Runtime data (Grafana Alloy write-ahead log)
+# =========================
+data-alloy/
+
+# Build artifacts
+hivebox.tar

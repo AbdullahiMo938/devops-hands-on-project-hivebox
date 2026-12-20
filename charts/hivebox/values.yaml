@@ -1,13 +1,74 @@
+# Two replicas so a rolling update or a node failure doesn't cause downtime.
 replicaCount: 2
 
 image:
-  repository: ghcr.io/abdullahimo938/hivebox
-  pullPolicy: Always
-  tag: "v2"
+  # Published by the CI release job, which also sets the tag to the commit SHA.
+  repository: ghcr.io/abdullahimo938/devops-hands-on-project-hivebox/hivebox
+  # SHA tags never change, so there's no need to pull every time.
+  pullPolicy: IfNotPresent
+  tag: ""   # defaults to the chart's appVersion
+
+# Empty when the GHCR package is public. For a private package, create the
+# secret in the namespace and list it, e.g. [{ name: ghcr-secret }].
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
 
 service:
   type: ClusterIP
   port: 3000
+  targetPort: 3000
+
+# Extra environment variables for the app (REDIS_HOST/PORT are set by the chart).
+env: {}
 
 probes:
-  readinessPath: /readyz #  readiness probe setting!
+  readinessPath: /readyz   # ready = can reach Valkey
+  livenessPath: /version   # alive = the process answers at all
+
+# The image runs as the unprivileged "node" user (uid 1000).
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+resources:
+  limits:
+    cpu: 200m
+    memory: 256Mi
+  requests:
+    cpu: 100m
+    memory: 128Mi
+
+valkey:
+  enabled: true
+  image: valkey/valkey:8.0
+  # Used only when enabled is false (e.g. a managed ElastiCache endpoint).
+  externalHost: ""
+  resources:
+    limits:
+      cpu: 200m
+      memory: 128Mi
+    requests:
+      cpu: 50m
+      memory: 64Mi
+
+# Monitoring. These need the kube-prometheus-stack CRDs (installed by
+# Terraform on EKS), so they're off by default and switched on by the deploy job.
+metrics:
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+  alerts:
+    enabled: false
+  dashboard:
+    enabled: false

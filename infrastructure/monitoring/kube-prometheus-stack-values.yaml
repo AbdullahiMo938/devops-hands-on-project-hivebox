@@ -1,0 +1,42 @@
+# Values for the kube-prometheus-stack Helm chart.
+# Used by Terraform on EKS (terraform/monitoring.tf) and by hand on KinD.
+
+global:
+  rbac:
+    # Adds ServiceMonitor/PrometheusRule permissions to the built-in "edit"
+    # role, so the namespace-scoped CI role can deploy the app's monitoring too.
+    createAggregateClusterRoles: true
+
+prometheus:
+  prometheusSpec:
+    # Pick up ServiceMonitors and rules from every namespace, not only ones
+    # labelled for this Helm release.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    retention: 7d
+    resources:
+      requests:
+        cpu: 200m
+        memory: 512Mi
+
+grafana:
+  # The admin password is set by Terraform (EKS) or --set (KinD), never here.
+  persistence:
+    enabled: false
+  sidecar:
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      searchNamespace: ALL   # load the HiveBox dashboard from the app's namespace
+
+# On EKS the control plane is managed by AWS, so these components can't be
+# scraped; turning them off avoids permanently "down" targets and false alerts.
+kubeControllerManager:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeEtcd:
+  enabled: false
+kubeProxy:
+  enabled: false

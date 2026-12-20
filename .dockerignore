@@ -1,0 +1,18 @@
+# Keep secrets, dependencies and tooling out of the Docker build context.
+.env
+.env.*
+*.pem
+*.key
+node_modules
+.git
+.github
+*.exe
+terraform
+charts
+infrastructure
+k8s
+data-alloy
+images
+test
+__mocks__
+*.tar

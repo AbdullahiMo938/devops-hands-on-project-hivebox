@@ -1,0 +1,18 @@
+{{- if .Values.metrics.serviceMonitor.enabled }}
+# Tells the Prometheus Operator (kube-prometheus-stack) to scrape /metrics
+# from every pod behind the API Service.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "hivebox.fullname" . }}
+  labels:
+    {{- include "hivebox.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "hivebox.apiSelectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.metrics.serviceMonitor.interval }}
+{{- end }}
